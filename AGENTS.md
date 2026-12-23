@@ -42,3 +42,17 @@
 - [ ] `docs/开发文档.md` 已更新（章节 + 变更记录）
 - [ ] `README.md` 已同步（如有用户可见变化）
 - [ ] `dist\文件伪装器.exe` 已重新打包并验证
+- [ ] **已上传 GitHub**：`git push origin main`，并打 tag 建 Release
+      （`gh release create vX.Y <含密码库的 exe> --repo hxh996633/file-disguiser`），
+      附件名 `FileDisguiser-vX.Y-win64-vault.exe`。流程见 `docs/开发文档.md` 8.3。
+      迭代版本不上传 GitHub 视为未交付。
+
+## 上传 GitHub 的硬约束
+
+- **密码库 `passwords.dat` / `passwords.seed.dat` / `.bak` / `build` / `dist` / 截图一律不入库**
+  （`.gitignore` 已挡）。密码库只随 Release 附件（exe 内置快照）分发，源码仓库保持干净。
+- 公开附件按所有者要求**带着内置密码库**上传（收件人靠它解压），
+  所以每次发版都在「公开 44 条密码」—— 只发确认过的 `dist` 产物，别把测试库/调试库发上去。
+- 本机 `github.com` 直连超时，`git push` 和 `gh` 走系统代理 `http://127.0.0.1:7877`
+  （已写进本仓库 `.git/config` 的 `http.proxy`；`gh` 命令要带
+  `HTTPS_PROXY=http://127.0.0.1:7877 HTTP_PROXY=http://127.0.0.1:7877`）。
