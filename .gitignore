@@ -1,0 +1,33 @@
+# ===== 密码与个人数据：绝不入库 =====
+passwords.dat
+passwords.dat.*
+passwords.seed.dat
+*.dpapi.bak
+settings.json
+
+# 个人脚本（涉及本机旧盘/注册表取数据）
+fetch_old_vault.ps1
+取回旧密码库.bat
+
+# ===== 构建产物与缓存 =====
+build/
+dist/
+__pycache__/
+*.pyc
+*.spec
+
+# ===== 本地备份 =====
+.build_backup/
+.sync_backup_v28/
+_test/work/
+_test/rarhelper/
+
+# ===== 测试现场临时目录（由测试脚本重建）=====
+_test/*.log
+_test/_tmp*/
+
+# ===== 测试截图与大体积现场图片（本地工件，不入库）=====
+_test/*.png
+_test/*.jpg
+_test/*.bmp
+_test/probe_e.ps1
