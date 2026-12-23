@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run non-GUI regression tests
+        shell: pwsh
+        run: |
+          $tests = @(
+            "doc_gate_test",
+            "seed_test",
+            "selfstore_test",
+            "vault_lock_test",
+            "bundle_test",
+            "rename_test",
+            "smart_unpack_test"
+          )
+          $failed = @()
+          foreach ($t in $tests) {
+            Write-Host "=== $t ==="
+            python "_test/$t.py"
+            if ($LASTEXITCODE -ne 0) { $failed += $t }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "FAILED: $($failed -join ', ')"
+            exit 1
+          }
+          Write-Host "ALL PASSED"

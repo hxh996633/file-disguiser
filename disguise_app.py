@@ -19,20 +19,26 @@
 """
 
 import os
+import re
 import sys
 import json
 import ctypes
 import struct
 import shutil
 import zipfile
+import tempfile
 import subprocess
 import threading
 import queue
 import traceback
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "文件伪装器"
-APP_VERSION = "3.2"
+APP_VERSION = "3.3"
+
+# 3.3：启动后后台查一次最新 Release（只读公开 API，离线/失败静默）
+UPDATE_API = "https://api.github.com/repos/hxh996633/file-disguiser/releases/latest"
 
 # ---------------------------------------------------------------- 常量
 
@@ -615,7 +621,20 @@ def dedup_passwords(vault):
     return out
 
 
-def crack_archive_password(archive, passwords, seven=None, log=None, cancel=None):
+def _crack_workers(n):
+    """试密码并发数（3.3）：候选少于 8 条就串行（日志/计数与老版本完全一致），
+    多了才并行，最多 8 路（每条起一个 7z 进程，再多只会抢 CPU）。"""
+    if n < 8:
+        return 1
+    try:
+        cpu = os.cpu_count() or 2
+    except Exception:
+        cpu = 2
+    return max(1, min(8, cpu, n))
+
+
+def crack_archive_password(archive, passwords, seven=None, log=None, cancel=None,
+                           workers=None):
     """逐个试密码，试出能打开 archive 的那一个 —— 纯逻辑，界面和 CLI 共用。
 
     先试空密码（没加密的包直接放过，不白试一轮）。
@@ -625,6 +644,7 @@ def crack_archive_password(archive, passwords, seven=None, log=None, cancel=None
       cancel 中途取消
       err    打不开（不是压缩包 / 文件不存在 / 7-Zip 缺失），第二项是说明
     log(消息, tag) 回调用来往界面写进度；cancel 是个单元素列表，[0] 为真就停。
+    workers：试密码并发数；None = 自动（<8 条串行，>=8 条 4~8 路）。
     """
     seven = seven or find_7z()
     if not seven:
@@ -639,17 +659,297 @@ def crack_archive_password(archive, passwords, seven=None, log=None, cancel=None
     if st == PT_ERR:
         return PT_ERR, msg, 0
 
-    for i, p in enumerate(passwords, 1):
+    if workers is None:
+        workers = _crack_workers(total)
+    workers = max(1, min(int(workers or 1), max(1, total)))
+
+    if workers <= 1:
+        for i, p in enumerate(passwords, 1):
+            if cancel and cancel[0]:
+                return "cancel", "", i - 1
+            st, msg = try_archive_password(archive, p, seven)
+            if st == PT_OK:
+                return PT_OK, p, i
+            if st == PT_ERR:
+                return PT_ERR, msg, i
+            if log:
+                log("[%d/%d] %s … 不对" % (i, total, mask_password(p)), "muted")
+        return "miss", "", total
+
+    # 并行：按窗口提交、按原顺序收结果 —— 返回的 tried 和串行完全一致（命中的位置）
+    base = 0
+    while base < total:
         if cancel and cancel[0]:
-            return "cancel", "", i - 1
-        st, msg = try_archive_password(archive, p, seven)
-        if st == PT_OK:
-            return PT_OK, p, i
-        if st == PT_ERR:
-            return PT_ERR, msg, i
-        if log:
-            log("[%d/%d] %s … 不对" % (i, total, mask_password(p)), "muted")
+            return "cancel", "", base
+        batch = list(enumerate(passwords[base:base + workers], base + 1))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [(i, p, ex.submit(try_archive_password, archive, p, seven))
+                    for i, p in batch]
+            results = []
+            for i, p, fut in futs:
+                try:
+                    s, m = fut.result()
+                except Exception as e:
+                    s, m = PT_ERR, "调用 7-Zip 失败：%s" % e
+                results.append((i, p, s, m))
+        for i, p, s, m in results:
+            if s == PT_OK:
+                return PT_OK, p, i
+            if s == PT_ERR:
+                return PT_ERR, m, i
+            if log:
+                log("[%d/%d] %s … 不对" % (i, total, mask_password(p)), "muted")
+        base += len(batch)
     return "miss", "", total
+
+
+# ---------------------------------------------------------------- 3.3 一键解压
+#
+# 「还原」页一键解压，以及 CLI 的 `unpack` / `crack` 共用这三块：
+#   1) archive_kind_of()     按文件名认压缩包类型（含分卷第一卷 .001 / .part1.rar）
+#   2) _unpack_real_archive() 对真实磁盘上的一个压缩包：空密码 → 密码库逐个试 → 解压
+#   3) smart_unpack()        对伪装文件：嗅探 → 切出数据段 → 上面那步 → 递归内层包/分卷
+# 全程不落盘密码、不写 passwords.dat。
+
+
+def archive_kind_of(name):
+    """按文件名判断压缩包类型：'zip' / 'rar' / '7z' / 'vol' / ''。
+
+    'vol' = 分卷的第一卷（xxx.7z.001 / xxx.zip.001 / xxx.part1.rar）；
+    第 2 卷往后（.002、part2.rar…）返回 ''，不单独当入口。
+    """
+    low = os.path.basename(name or "").lower()
+    if not low:
+        return ""
+    m = re.search(r"\.part(\d+)\.rar$", low)
+    if m:
+        return "vol" if int(m.group(1)) == 1 else ""
+    m = re.search(r"\.(zip|rar|7z)\.(\d{3})$", low)
+    if m:
+        return "vol" if m.group(2) == "001" else ""
+    for ext, kind in ((".zip", "zip"), (".rar", "rar"), (".7z", "7z")):
+        if low.endswith(ext):
+            return kind
+    return ""
+
+
+def _nested_stem(name):
+    """内层压缩包解到哪个子目录：去掉 .zip/.rar/.7z/.001/.part1.rar 后缀"""
+    base = os.path.basename(name or "")
+    low = base.lower()
+    m = re.search(r"\.part0*1\.rar$", low)
+    if m:
+        return base[:m.start()] or "inner"
+    m = re.search(r"\.(zip|rar|7z)\.001$", low)
+    if m:
+        return base[:m.start()] or "inner"
+    return os.path.splitext(base)[0] or "inner"
+
+
+def _kind_of_volume_head(path):
+    """分卷第一卷具体是哪类：rar 的分卷看后缀 .rar，其余按 .zip.001 / .7z.001 判断"""
+    low = (path or "").lower()
+    if low.endswith(".rar"):
+        return "rar"
+    if ".zip." in low:
+        return "zip"
+    if ".7z." in low:
+        return "7z"
+    if low.endswith(".zip.001"):
+        return "zip"
+    return "7z"
+
+
+def _extract_archive_file(archive, dest, password=None):
+    """解一个真实存在磁盘上的压缩包（zip/rar/7z/分卷第一卷）。返回 (ok, msg)"""
+    ok, msg = extract_with_7z(archive, dest, password)
+    if ok:
+        return True, msg
+    low = archive.lower()
+    if low.endswith(".rar") or ".part" in os.path.basename(low):
+        ok2, msg2 = extract_with_unrar(archive, dest, password)
+        if ok2:
+            return True, msg2
+        msg = msg + "；" + msg2
+    if low.endswith(".zip"):
+        ok3, msg3 = extract_zip(archive, dest, password)
+        if ok3:
+            return True, msg3
+    return False, msg
+
+
+def _unpack_real_archive(arch, out_dir, pwds, seven=None, log=None, cancel=None):
+    """解一个真实存在的压缩包文件：先空密码，不行拿密码库逐条试。
+
+    返回 (ok, hit, tried, msg)。七个字：纯逻辑，线程安全，GUI/CLI 共用。
+    """
+    st, pwd, tried = crack_archive_password(arch, pwds, seven=seven, log=log, cancel=cancel)
+    if st == "cancel":
+        return False, "", tried, "已取消"
+    if st == PT_ERR:
+        return False, "", tried, "打不开：%s" % pwd
+    if st == "miss":
+        return False, "", tried, "密码库里的 %d 个密码都不对" % len(pwds)
+    ok, msg = _extract_archive_file(arch, out_dir, pwd or None)
+    if not ok:
+        return False, pwd, tried, msg
+    return True, pwd, tried, msg
+
+
+def smart_unpack(path, dest_dir, passwords=None, progress=None, log=None,
+                 cancel=None, max_depth=2):
+    """一键解压（3.3）：嗅探 → 切数据段 → 自动试密码 → 解压 → 递归内层压缩包/分卷。
+
+    path       伪装文件（也可以直接是普通压缩包 / 分卷第一卷）
+    dest_dir   解到哪个目录
+    passwords  候选密码列表（字符串或 {"pwd":...} 都行；会自动去重去空）
+    max_depth  最多再往下钻几层内层压缩包（默认 2）
+    返回 dict(ok, dest, hit, tried, layers, nested, msg, kind) —— 不抛异常。
+    """
+    def _log(m, tag=None):
+        if log:
+            log(m, tag)
+
+    res = {"ok": False, "dest": dest_dir, "hit": "", "tried": 0,
+           "layers": 0, "nested": [], "msg": "", "kind": ""}
+    pwds = dedup_passwords(list(passwords or []))
+    src = os.path.abspath(path) if path else ""
+    if not src or not os.path.isfile(src):
+        res["msg"] = "文件不存在：%s" % (path or "")
+        return res
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+    except Exception as e:
+        res["msg"] = "无法创建目标目录：%s" % e
+        return res
+    seven = find_7z()
+
+    # 1) 嗅探：优先用嵌入的压缩包；没有就把文件本身当压缩包（普通 zip / 分卷第一卷）
+    tmpdir = None
+    try:
+        try:
+            cands = detect_all(src, progress=progress, cancel=cancel)
+        except Exception:
+            cands = []
+        if cands:
+            kind = cands[0]["kind"]
+            start = int(cands[0]["start"])
+            tmpdir = tempfile.mkdtemp(prefix="fd_unpack_")
+            ext = {"zip": ".zip", "rar": ".rar", "7z": ".7z"}.get(kind, ".bin")
+            arch = os.path.join(tmpdir, "payload" + ext)
+            _log("找到内嵌压缩包（%s，偏移 %d），正在提取数据段…" % (kind, start), "muted")
+            copy_range(src, start, arch, progress=progress, cancel=cancel)
+        else:
+            nk = archive_kind_of(src)
+            if not nk:
+                res["msg"] = "没有在这个文件里找到压缩包"
+                return res
+            kind = _kind_of_volume_head(src) if nk == "vol" else nk
+            arch = src
+        res["kind"] = kind
+
+        ok, hit, tried, msg = _unpack_real_archive(
+            arch, dest_dir, pwds, seven=seven, log=_log, cancel=cancel)
+        res["tried"] = tried
+        res["hit"] = hit
+        if not ok:
+            res["msg"] = msg
+            _log("解压失败：%s" % msg, "err")
+            return res
+        res["ok"] = True
+        res["layers"] = 1
+        res["msg"] = msg
+        _log(msg, "ok")
+        if hit:
+            _log("密码命中：%s（第 %d 个%s）" % (
+                mask_password(hit), tried, ""), "ok")
+        elif tried == 0:
+            _log("这个包没加密，直接解开了", "muted")
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # 2) 递归内层：解出来的目录里如果还有压缩包（含分卷第一卷），继续解到同名子目录
+    frontier = [(dest_dir, 0)]
+    while frontier:
+        cur, depth = frontier.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            names = sorted(os.listdir(cur))
+        except Exception:
+            continue
+        for nm in names:
+            full = os.path.join(cur, nm)
+            if not os.path.isfile(full):
+                continue
+            if not archive_kind_of(nm):
+                continue
+            stem = _nested_stem(nm)
+            sub = os.path.join(cur, stem)
+            if os.path.exists(sub):
+                sub = os.path.join(cur, stem + "_" + str(depth + 1))
+            try:
+                os.makedirs(sub, exist_ok=True)
+            except Exception:
+                continue
+            res["nested"].append(os.path.relpath(sub, dest_dir))
+            _log("发现内层压缩包：%s，尝试解开…" % nm, "info")
+            ok2, hit2, tried2, msg2 = _unpack_real_archive(
+                full, sub, pwds, seven=seven, log=_log, cancel=cancel)
+            if ok2:
+                res["layers"] += 1
+                if hit2 and not res["hit"]:
+                    res["hit"] = hit2
+                _log("内层解开：%s（%s）" % (nm, msg2), "ok")
+                frontier.append((sub, depth + 1))
+            else:
+                _log("内层没解开：%s（%s）" % (nm, msg2), "warn")
+                try:
+                    if not os.listdir(sub):
+                        os.rmdir(sub)
+                        if res["nested"] and res["nested"][-1] == os.path.relpath(sub, dest_dir):
+                            res["nested"].pop()
+                except Exception:
+                    pass
+    return res
+
+
+# ---------------------------------------------------------------- 3.3 版本检查
+
+def version_tuple(v):
+    """'v3.3' / '3.10.2' → (3, 3) / (3, 10, 2)：只取数字段，非数字截断"""
+    out = []
+    for part in str(v or "").strip().lstrip("vV").split("."):
+        num = ""
+        for ch in part:
+            if ch.isdigit():
+                num += ch
+            else:
+                break
+        out.append(int(num) if num else 0)
+    while len(out) < 2:
+        out.append(0)
+    return tuple(out)
+
+
+def version_newer(tag, cur):
+    """tag 比 cur 新返回 True（只比数字段，3.10 > 3.9）"""
+    return version_tuple(tag) > version_tuple(cur)
+
+
+def check_latest_release(timeout=4.0):
+    """查 GitHub 最新 Release 的 tag。离线 / 超时 / 任何异常一律返回 ("", "")，静默。"""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            UPDATE_API, headers={"User-Agent": "FileDisguiser/%s" % APP_VERSION,
+                                 "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+        return (data.get("tag_name") or "").strip(), (data.get("html_url") or "")
+    except Exception:
+        return "", ""
 
 
 # ---------------------------------------------------------------- 高清打包流程
@@ -4783,6 +5083,8 @@ class DisguiserApp(tk.Tk):
         # 拖放要在窗口真正建好之后再挂（要拿 HWND）
         self.drop = FileDropTarget(self, self._on_drop)
         self.after(200, self.drop.install)
+        # 3.3：启动 1.5 秒后后台查一次新版本（离线/失败静默，不拖慢启动）
+        self.after(1500, self._start_update_check)
 
     # -------------------------------------------------- 主窗口被还原
     def _on_root_map(self, e=None):
@@ -5036,6 +5338,12 @@ class DisguiserApp(tk.Tk):
         self.lbl_status = tk.Label(bar, text="就绪", bg=NAV, fg=MUTED,
                                    font=(FONT, 9))
         self.lbl_status.pack(side="left")
+        # 3.3：有新版本时在这里显示「有新版本 vX.Y，点此下载」（平时空着）
+        self.lbl_update = tk.Label(bar, text="", bg=NAV, fg=ACCENT,
+                                   font=(FONT, 9), cursor="hand2")
+        self.lbl_update.pack(side="left", padx=(S(14), 0))
+        self.lbl_update.bind("<Button-1>", self._open_update)
+        self._update_url = ""
         self.lbl_status_r = tk.Label(bar, text="", bg=NAV, fg=MUTED2,
                                      font=(FONT, 8))
         self.lbl_status_r.pack(side="right", padx=S(20))
@@ -5129,6 +5437,30 @@ class DisguiserApp(tk.Tk):
             self.lbl_status_dot.configure(fg=col)
         except Exception:
             pass
+
+    # -------------------------------------------------- 3.3 新版本提示
+    def _open_update(self, e=None):
+        if self._update_url:
+            try:
+                import webbrowser
+                webbrowser.open(self._update_url)
+            except Exception:
+                pass
+
+    def _start_update_check(self):
+        """后台查一次最新 Release；有新版本才往界面丢一条 update 消息。"""
+        if os.environ.get("FD_SKIP_UPDATE"):
+            return
+
+        def work():
+            try:
+                tag, url = check_latest_release()
+                if tag and version_newer(tag, APP_VERSION):
+                    self.q.put(("update", tag, url))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _fit_window(self):
         """按内容实际所需尺寸调整窗口，并居中（不超过屏幕可用高度）"""
@@ -5372,7 +5704,7 @@ class DisguiserApp(tk.Tk):
     # -------------------------------------------------- 还原页
     def _build_unpack_tab(self):
         t = self.tab_unpack.inner
-        self._page_head(t, "还原", "自动找出藏在文件尾部的压缩包，一键提取或解压")
+        self._page_head(t, "还原", "自动找出藏在文件尾部的压缩包，一键解压（自动试密码、含内层包/分卷）")
 
         c = self._card(t, "① 选择伪装文件")
         self.drop_zones["unpack"] = c
@@ -5411,10 +5743,10 @@ class DisguiserApp(tk.Tk):
         c = self._card(t, "③ 还原")
         row = ttk.Frame(c, style="Card.TFrame")
         row.pack(fill="x")
-        self.btn_extract = ttk.Button(row, text="提取为压缩包", style="Accent.TButton",
+        self.btn_extract = ttk.Button(row, text="提取为压缩包", style="Ghost.TButton",
                                       command=self.do_extract_file)
         self.btn_extract.pack(side="left")
-        self.btn_unzip = ttk.Button(row, text="直接解压到目录", style="Ghost.TButton",
+        self.btn_unzip = ttk.Button(row, text="一键解压（自动试密码）", style="Accent.TButton",
                                     command=self.do_extract_dir)
         self.btn_unzip.pack(side="left", padx=6)
         self.var_extract_out = tk.StringVar()
@@ -6233,58 +6565,52 @@ class DisguiserApp(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def do_extract_dir(self):
+        """一键解压（3.3）：嗅探 → 自动拿密码库试密码 → 解压 → 内层压缩包/分卷继续解。"""
         vals = self._current_start()
         if not vals:
             messagebox.showwarning(APP_NAME, "请先检测并选择一个嵌入的压缩包")
             return
-        kind = vals[0]
         src = self.var_dis.get().strip()
-        start = int(vals[1])
-        pwd = self.var_pwd2.get() or None
-        d = filedialog.askdirectory(title="选择解压到哪个目录")
+        d = filedialog.askdirectory(title="一键解压到哪个目录")
         if not d:
             return
         d = d.replace("/", os.sep)
+        pwds = []
+        pwd0 = self.var_pwd2.get() or ""
+        if pwd0:
+            pwds.append(pwd0)
+        try:
+            pwds += dedup_passwords(self.vault)
+        except Exception:
+            pass
         self._set_busy(True)
-        self._write(self.txt_unpack, "正在解压到 %s ..." % d)
+        self._write(self.txt_unpack,
+                    "一键解压到 %s（候选密码 %d 个）..." % (d, len(pwds)))
 
         def work():
             try:
-                if kind == "zip":
-                    # zipfile 自带偏移补偿，可以直接读整个伪装文件，不用先切出来
-                    ok, msg = extract_zip(src, d, password=pwd)
-                    if not ok:
-                        self.q.put(("log", self.txt_unpack, msg, "warn"))
-                        ok2, msg2 = extract_with_7z(src, d, password=pwd)
-                        self.q.put(("log", self.txt_unpack, msg2, "ok" if ok2 else "err"))
-                        self.q.put(("done", "unzip", d if ok2 else None))
-                        return
-                    self.q.put(("log", self.txt_unpack, msg, "ok"))
+                res = smart_unpack(
+                    src, d, passwords=pwds,
+                    progress=lambda c, t: self.q.put(("prog", self.pb_unpack, c, t, "解压")),
+                    log=lambda m, tag=None: self.q.put(("log", self.txt_unpack, m, tag or "info")),
+                    cancel=self.cancel_flag)
+                if res.get("ok"):
+                    extra = ""
+                    if res.get("layers", 1) > 1:
+                        extra = "；连内层共解开 %d 层" % res["layers"]
+                    self.q.put(("log", self.txt_unpack,
+                                "一键解压完成：%s（%s）%s" % (
+                                    d,
+                                    ("密码 " + mask_password(res["hit"])) if res.get("hit")
+                                    else "未加密，无需密码",
+                                    extra), "ok"))
                     self.q.put(("done", "unzip", d))
-                    return
-
-                # rar / 7z：先把数据段切出来，再交给 7-Zip / WinRAR
-                tmp = os.path.join(d, "~tmp_extract_" + os.path.basename(src) + "." + kind)
-                copy_range(src, start, tmp)
-                try:
-                    if kind == "rar":
-                        ok, msg = extract_with_7z(tmp, d, password=pwd)
-                        if not ok:
-                            ok2, msg2 = extract_with_unrar(tmp, d, password=pwd)
-                            self.q.put(("log", self.txt_unpack, msg2, "ok" if ok2 else "err"))
-                        else:
-                            self.q.put(("log", self.txt_unpack, msg, "ok"))
-                    else:
-                        ok, msg = extract_with_7z(tmp, d, password=pwd)
-                        self.q.put(("log", self.txt_unpack, msg, "ok" if ok else "err"))
-                finally:
-                    try:
-                        os.remove(tmp)
-                    except Exception:
-                        pass
-                self.q.put(("done", "unzip", d))
+                else:
+                    self.q.put(("log", self.txt_unpack,
+                                "一键解压失败：%s" % (res.get("msg") or "未知原因"), "err"))
+                    self.q.put(("done", "unzip", None))
             except Exception as e:
-                self.q.put(("log", self.txt_unpack, "解压失败：%s" % e, "err"))
+                self.q.put(("log", self.txt_unpack, "一键解压失败：%s" % e, "err"))
                 self.q.put(("done", "unzip", None))
 
         threading.Thread(target=work, daemon=True).start()
@@ -7158,6 +7484,14 @@ class DisguiserApp(tk.Tk):
                         pass
             elif what == "ptest":
                 self._after_ptest(result)
+        elif kind == "update":
+            # 3.3：有新版本 → 状态栏右侧出现可点的下载提示
+            _, tag, url = (list(item) + ["", ""])[:3]
+            self._update_url = url or ""
+            try:
+                self.lbl_update.configure(text="有新版本 %s，点此下载" % tag)
+            except Exception:
+                pass
 
 
 # ================================================================ CLI
@@ -7197,6 +7531,26 @@ def cli(argv):
 
     # 只读诊断：密码库在哪、有几条、用的是本地文件还是 exe 内置那份
     sub.add_parser("vault", help="看密码库状态（路径 / 条数 / 来自本地文件还是 exe 内置）")
+
+    # 3.3 新增：一键解压 / 单独试密码 / 批量改名（CLI 也能全套跑）
+    p6 = sub.add_parser("unpack", help="一键解压：嗅探 + 自动用密码库试密码 + 递归内层包/分卷")
+    p6.add_argument("file")
+    p6.add_argument("-d", "--dir", required=True, help="解压到哪个目录")
+    p6.add_argument("-p", "--password", action="append", default=[], help="额外先试的密码，可写多次")
+
+    p7 = sub.add_parser("crack", help="用密码库试出一个压缩包的密码（加 -d 直接解压）")
+    p7.add_argument("file")
+    p7.add_argument("-d", "--dir", default=None, help="试出来后解压到这个目录")
+    p7.add_argument("-p", "--password", action="append", default=[], help="额外先试的密码，可写多次")
+
+    p8 = sub.add_parser("rename", help="批量改名：删文字 / 统一后缀（默认只预览，--apply 才真改）")
+    p8.add_argument("paths", nargs="+", help="文件，或目录（目录只取其中文件，不含子目录）")
+    p8.add_argument("--strip", action="append", default=[], help="要删掉的文字，可写多次")
+    p8.add_argument("--ext", default="", help="统一改成的后缀（不改就空着）")
+    p8.add_argument("--match-case", action="store_true", help="区分大小写")
+    p8.add_argument("--name-only", action="store_true", help="只改主文件名，不动后缀")
+    p8.add_argument("--auto-index", action="store_true", help="重名时自动加 (1)(2)")
+    p8.add_argument("--apply", action="store_true", help="真的执行改名（不加只预览）")
 
     a = ap.parse_args(argv)
     if not a.cmd:
@@ -7261,6 +7615,78 @@ def cli(argv):
             return 0 if ok else 1
         print("未发现嵌入的压缩包")
         return 1
+
+    if a.cmd == "unpack":
+        items, _err, _parked = vault_load_safe()
+        pwds = dedup_passwords(list(a.password or []) + dedup_passwords(items))
+
+        def _ulog(m, tag=None):
+            print("  " + str(m))
+
+        res = smart_unpack(a.file, a.dir, passwords=pwds, log=_ulog)
+        if res["ok"]:
+            print("完成：%s（共解开 %d 层%s）" % (
+                a.dir, res["layers"],
+                ("，密码：" + res["hit"]) if res["hit"] else "，未加密"))
+            return 0
+        print("失败：%s" % (res.get("msg") or "未知原因"))
+        return 1
+
+    if a.cmd == "crack":
+        items, _err, _parked = vault_load_safe()
+        pwds = dedup_passwords(list(a.password or []) + dedup_passwords(items))
+        print("试 %s（%d 个候选密码）" % (a.file, len(pwds)))
+
+        def _clog(m, tag=None):
+            print("  " + m)
+
+        st, pwd, tried = crack_archive_password(a.file, pwds, log=_clog)
+        if st == PT_ERR:
+            print("打不开：%s" % pwd)
+            return 1
+        if st == "miss":
+            print("%d 个密码都不对" % tried)
+            return 1
+        if st == "cancel":
+            print("已取消")
+            return 1
+        if not pwd:
+            print("这个包没加密")
+        else:
+            print("第 %d 个命中：%s" % (tried, pwd))
+        if a.dir:
+            ok, msg = _extract_archive_file(a.file, a.dir, pwd or None)
+            print(msg)
+            return 0 if ok else 1
+        return 0
+
+    if a.cmd == "rename":
+        opts = {"words": list(a.strip or []), "match_case": a.match_case,
+                "name_only": a.name_only, "ext": a.ext, "auto_index": a.auto_index}
+        paths = []
+        for p in a.paths:
+            if os.path.isdir(p):
+                paths += [os.path.join(p, x) for x in sorted(os.listdir(p))
+                          if os.path.isfile(os.path.join(p, x))]
+            elif os.path.isfile(p):
+                paths.append(p)
+        if not paths:
+            print("没有找到文件")
+            return 1
+        plan = rename_plan(paths, opts)
+        n_ok = 0
+        for r in plan:
+            flag = "OK " if r["status"] == RN_OK else "--- "
+            print("%s%s -> %s  [%s%s]" % (flag, r["old"], r["new"], r["status"],
+                                          ("：" + r["note"]) if r["note"] else ""))
+            if r["status"] == RN_OK:
+                n_ok += 1
+        if not a.apply:
+            print("预览完成：%d 个可改（加 --apply 执行）" % n_ok)
+            return 0
+        ok, errs = rename_execute(plan, log=lambda m: print("  " + m))
+        print("已改名 %d 个%s" % (len(ok), ("，失败 %d 个" % len(errs)) if errs else ""))
+        return 1 if errs else 0
 
     if a.cmd == "winrar":
         st = find_winrar_state()
