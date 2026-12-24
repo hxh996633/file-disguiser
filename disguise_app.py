@@ -35,7 +35,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "文件伪装器"
-APP_VERSION = "3.3"
+APP_VERSION = "3.4"
 
 # 3.3：启动后后台查一次最新 Release（只读公开 API，离线/失败静默）
 UPDATE_API = "https://api.github.com/repos/hxh996633/file-disguiser/releases/latest"
@@ -2913,7 +2913,8 @@ def deliver_password_to_winrar(pwd):
         u.SetForegroundWindow(d["hwnd"])
     except Exception:
         pass
-    time.sleep(0.12)
+    # 3.4：不再无条件 sleep(0.12)。后面的写入走 WM_SETTEXT / PostMessage(BM_CLICK)，
+    # 都不依赖焦点；盲试每条密码省下这 0.12 秒。
     used = None
     targets = [h for h in [d.get("edit")] + list(d.get("edits") or []) if h]
     for h in targets:
@@ -2922,8 +2923,8 @@ def deliver_password_to_winrar(pwd):
             break
     if used is None:
         # 重新枚举一次再试：WinRAR 的密码框刚激活时可能还拿不到 Edit 句柄
-        time.sleep(0.2)
-        d2 = _wait_pwd_dialog(0.6)
+        time.sleep(0.05)
+        d2 = _wait_pwd_dialog(0.35)
         for h in [h for h in [d2.get("edit")] + list(d2.get("edits") or []) if h]:
             if _set_edit_text(h, pwd):
                 used = h
@@ -2944,9 +2945,13 @@ def deliver_password_to_winrar(pwd):
             # PostMessageW：点确定后 WinRAR 会弹「正在解压 / 密码错误」模态框，
             # 同步 SendMessageW 会卡在对方的模态消息循环里
             u.PostMessageW(d["btn"], BM_CLICK, 0, 0)
-            time.sleep(0.25)
-            if not u.IsWindow(d["hwnd"]):
-                return True, "密码已填进 WinRAR 并点了确定"
+            # 3.4：原来是死等 0.25 秒。改成每 10ms 看框关没关，通常 30~60ms 就返回；
+            # 300ms 还没关再退回「聚焦 + 回车」的旧路径。
+            _end = time.time() + 0.30
+            while time.time() < _end:
+                if not u.IsWindow(d["hwnd"]):
+                    return True, "密码已填进 WinRAR 并点了确定"
+                time.sleep(0.01)
         except Exception:
             pass
     try:
@@ -3000,7 +3005,7 @@ def _close_msgbox(d):
     if btn:
         try:
             u.PostMessageW(btn[0], BM_CLICK, 0, 0)
-            time.sleep(0.12)
+            time.sleep(0.05)      # 3.4：0.12 → 0.05，后续轮询会等新密码框/裁决
         except Exception:
             pass
 
@@ -3016,7 +3021,9 @@ def _wait_password_verdict(old_hwnd, timeout=4.0, cancel=None):
 
     WinRAR 的行为：密码错 → 关掉密码框 → 弹「密码错误」→ 你点掉它 → 又弹一个新密码框。
     密码对 → 关掉密码框，然后去开包 / 解压。
-    所以「框关了」还要再等半秒确认没弹错误框，才算成功 —— 不然会把错的判成对的。
+
+    3.4 提速：轮询间隔 0.1→0.03 秒；框关了以后不再无脑 sleep(0.45)，而是每 30ms
+    看错误框/新密码框有没有冒头 —— 错了立刻点掉判 bad，对了才等满 0.45 秒的安静期。
     """
     end = time.time() + timeout
     gone = False
@@ -3036,15 +3043,24 @@ def _wait_password_verdict(old_hwnd, timeout=4.0, cancel=None):
         if not d["hwnd"]:
             gone = True
             break
-        time.sleep(0.1)
+        time.sleep(0.03)
     if not gone:
         return "unknown"
-    time.sleep(0.45)                        # 给"密码错误"框留出冒头的时间
-    box = _winrar_msgbox()
-    if box:
-        bad = _is_password_error(box)
-        _close_msgbox(box)
-        return "bad" if bad else "ok"
+    quiet_end = time.time() + 0.45          # 给"密码错误"框留出冒头的时间
+    while time.time() < quiet_end:
+        if cancel and cancel[0]:
+            return "bad"
+        d = _winrar_pwd_dialog()
+        if d["hwnd"] and d["hwnd"] != old_hwnd:
+            return "bad"
+        box = _winrar_msgbox()
+        if box:
+            bad = _is_password_error(box)
+            _close_msgbox(box)
+            # 不是「密码错误」的提示框（比如 .7z 的「诊断信息」）不能当成密码对了，
+            # 返回 unknown 让 blind_try 下一步按「框关了又不再弹」止损，绝不谎报 ok。
+            return "bad" if bad else "unknown"
+        time.sleep(0.03)
     return "ok"
 
 
@@ -3071,7 +3087,7 @@ def _wait_pwd_dialog(timeout=1.5):
         d = _winrar_pwd_dialog()
         if d["hwnd"]:
             return d
-        time.sleep(0.1)
+        time.sleep(0.03)
     return {"hwnd": None}
 
 
@@ -3082,7 +3098,7 @@ def winrar_blind_try(passwords, log=None, cancel=None, per_try=4.0):
     包放在深目录、是 -hp 加密的、WinRAR 还没成功打开过所以没进记录……
     但**密码框就在屏幕上**，WinRAR 自己会校验。所以退一步：不问包在哪，直接喂密码。
 
-    代价：比 7z 校验慢（每条约 0.5~1.5 秒，要等 WinRAR 的反应），
+    代价：比 7z 校验慢（3.4 提速后每条约 0.2~0.4 秒，仍要等 WinRAR 的反应），
     而且会真的让 WinRAR 尝试打开文件。包特别大也没关系 —— 它只解文件头。
 
     返回 (状态, 密码, 试了几个)：ok / miss / cancel / err
@@ -4032,26 +4048,66 @@ class ThemeSwitch(tk.Frame):
                 lbl.configure(bg=CARD2, fg=MUTED, font=(FONT, 9))
 
 
-class FileDropTarget:
-    """Windows 原生拖放（WM_DROPFILES）：整窗接受拖入，再按落点决定交给哪个区域。
+# OLE 拖放用到的 Win32 结构（x64 对齐：FORMATETC 的 ptd 在偏移 8，STGMEDIUM 的
+# 联合指针也在偏移 8），照 Windows SDK 头文件摆，不能随手写紧凑排列。
+class _OleFormatEtc(ctypes.Structure):
+    _fields_ = [("cfFormat", ctypes.c_uint16),
+                ("ptd", ctypes.c_void_p),
+                ("dwAspect", ctypes.c_uint32),
+                ("lindex", ctypes.c_int32),
+                ("tymed", ctypes.c_uint32)]
 
-    tkinter 本身不处理资源管理器拖过来的文件，这里用 ctypes 挂窗口子类化，
-    截 WM_DROPFILES 拿文件列表 + 落点坐标，转成 Tk 坐标后交给界面判断。
-    注意：**不能在窗口过程里直接调 Tk**（Tk 可能正在分派消息），
-    所以只把数据塞进队列，由 Tk 的定时器取出来处理。
+
+class _OleStgMedium(ctypes.Structure):
+    _fields_ = [("tymed", ctypes.c_uint32),
+                ("hGlobal", ctypes.c_void_p),
+                ("pUnkForRelease", ctypes.c_void_p)]
+
+
+class _OleComObject(ctypes.Structure):
+    _fields_ = [("lpVtbl", ctypes.c_void_p)]
+
+
+class FileDropTarget:
+    """Windows 拖放：整窗接受拖入，再按落点决定交给哪个区域，并给悬停卡片高亮。
+
+    两条通道同时挂：
+      · WM_DROPFILES（DragAcceptFiles + 子类化）—— 老式拖放源 / 测试 / 兜底；
+      · OLE IDropTarget（RegisterDragDrop）—— 资源管理器真正走的那条，靠它在
+        DragEnter / DragOver / DragLeave 时给卡片描边高亮（WM_DROPFILES 只有松手
+        那一刻才来消息，做不出"拖到哪儿亮哪儿"）。
+
+    注意：**不能在窗口过程 / COM 回调里直接调 Tk**（Tk 可能正在分派消息），
+    所以回调只记坐标/把文件塞进队列，由 Tk 的定时器取出来处理。
     """
 
     WM_DROPFILES = 0x0233
     GWLP_WNDPROC = -4
+    # GUID 按内存字节序写（Data1/2/3 小端）
+    IID_IUNKNOWN = bytes.fromhex("0000000000000000c000000000000046")
+    IID_IDROPTARGET = bytes.fromhex("2201000000000000c000000000000046")
 
-    def __init__(self, root, on_drop):
+    def __init__(self, root, on_drop, on_hover=None, zone_at=None):
         self.root = root
         self.on_drop = on_drop          # on_drop(x_root, y_root, [paths])
+        self.on_hover = on_hover or (lambda zone: None)
+        self.zone_at = zone_at or (lambda x, y: None)
         self._hwnd = None
         self._queue = []
         self._proc = None
         self.ok = False
+        self.ole_ok = False
+        # OLE 悬停（DragEnter/DragOver 只写这两个变量，Tk 侧 _poll 再算落点）
+        self._hover_pending = None
+        self._hover_left = False
+        # 防止 COM 回调 / vtable / 句柄被 GC 回收
+        self._ole_refs = 1
+        self._ole_com = None
+        self._ole_vtbl = None
+        self._ole_vtbl_arr = None
+        self._ole_cbs = None
 
+    # ------------------------------------------------------------ 安装 / 卸载
     def install(self):
         if os.name != "nt":
             return False
@@ -4083,10 +4139,200 @@ class FileDropTarget:
                 return False
             self._hwnd = hwnd
             self.ok = True
-            self.root.after(120, self._poll)
+            # 3.4：再登记 OLE 拖放目标（悬停高亮靠它）。失败也不影响 WM_DROPFILES 兜底。
+            try:
+                self.ole_ok = bool(self._install_ole(hwnd))
+            except Exception:
+                self.ole_ok = False
+            self.root.after(60, self._poll)
             return True
         except Exception:
             return False
+
+    def _install_ole(self, hwnd):
+        """注册 OLE IDropTarget。返回 True/False。"""
+        ole32 = ctypes.windll.ole32
+        ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+        ole32.OleInitialize.restype = ctypes.c_long
+        try:
+            ole32.OleInitialize(None)       # Tk 主线程进 STA；已初始化过会返回 S_FALSE
+        except Exception:
+            pass
+
+        HRESULT = ctypes.c_long
+        ULONG = ctypes.c_ulong
+        QI = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_void_p))
+        RF = ctypes.WINFUNCTYPE(ULONG, ctypes.c_void_p)
+        # POINTL 是 8 字节小结构，x64 ABI 按值放在一个 64 位寄存器里（低 32 位 x、
+        # 高 32 位 y）。这里用 c_uint64 接，避免 ctypes 结构体按值回调的兼容问题。
+        ENTER = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.c_uint32, ctypes.c_uint64,
+                                   ctypes.POINTER(ctypes.c_uint32))
+        OVER = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, ctypes.c_uint32,
+                                  ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint32))
+        LEAVE = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p)
+        DROP = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_uint32, ctypes.c_uint64,
+                                  ctypes.POINTER(ctypes.c_uint32))
+        self._ole_types = (QI, RF, ENTER, OVER, LEAVE, DROP)
+
+        def _qi(this, riid, ppv):
+            try:
+                if not ppv:
+                    return -2147024809      # E_INVALIDARG
+                ppv[0] = None
+                if not riid:
+                    return -2147024809
+                guid = ctypes.string_at(riid, 16)
+                if guid in (self.IID_IUNKNOWN, self.IID_IDROPTARGET):
+                    ppv[0] = this
+                    self._ole_refs += 1
+                    return 0
+                return -2147467262          # E_NOINTERFACE
+            except Exception:
+                return -2147467259          # E_FAIL
+
+        def _addref(this):
+            self._ole_refs += 1
+            return self._ole_refs
+
+        def _release(this):
+            if self._ole_refs > 0:
+                self._ole_refs -= 1
+            return self._ole_refs              # 我们自己留一份引用，不释放内存
+
+        def _enter(this, dataobj, keystate, pt, effect):
+            try:
+                self._set_ole_effect(effect)
+                self._hover_left = False
+                self._hover_pending = self._split_point(pt)
+            except Exception:
+                pass
+            return 0
+
+        def _over(this, keystate, pt, effect):
+            try:
+                self._set_ole_effect(effect)
+                self._hover_pending = self._split_point(pt)
+            except Exception:
+                pass
+            return 0
+
+        def _leave(this):
+            try:
+                self._hover_pending = None
+                self._hover_left = True
+            except Exception:
+                pass
+            return 0
+
+        def _drop(this, dataobj, keystate, pt, effect):
+            try:
+                self._set_ole_effect(effect)
+                x, y = self._split_point(pt)
+                paths = self._ole_paths(dataobj)
+                self._hover_pending = None
+                self._hover_left = True
+                if paths:
+                    # 跟 WM_DROPFILES 一样只塞队列，由 Tk 侧 _poll 分派
+                    self._queue.append((x, y, paths))
+            except Exception:
+                pass
+            return 0
+
+        self._ole_cbs = (QI(_qi), RF(_addref), RF(_release),
+                         ENTER(_enter), OVER(_over), LEAVE(_leave), DROP(_drop))
+        self._ole_vtbl_arr = (ctypes.c_void_p * 7)(
+            *[ctypes.cast(fn, ctypes.c_void_p).value for fn in self._ole_cbs])
+        self._ole_vtbl = ctypes.addressof(self._ole_vtbl_arr)
+        self._ole_com = _OleComObject(lpVtbl=self._ole_vtbl)
+
+        ole32.RegisterDragDrop.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        ole32.RegisterDragDrop.restype = ctypes.c_long
+        hr = ole32.RegisterDragDrop(ctypes.c_void_p(hwnd),
+                                    ctypes.c_void_p(ctypes.addressof(self._ole_com)))
+        self._ole_hr = int(hr)
+        return hr == 0
+
+    @staticmethod
+    def _split_point(pt):
+        """把 x64 寄存器里按值传的 POINTL 拆成有符号 (x, y)"""
+        v = int(pt) & 0xFFFFFFFFFFFFFFFF
+        return _s32(v & 0xFFFFFFFF), _s32((v >> 32) & 0xFFFFFFFF)
+
+    @staticmethod
+    def _set_ole_effect(effect_ptr):
+        """按源允许的效果挑一个（优先 COPY），写回 *pdwEffect"""
+        try:
+            allowed = int(effect_ptr[0])
+            for eff in (1, 2, 4):          # COPY / MOVE / LINK
+                if allowed & eff:
+                    effect_ptr[0] = eff
+                    return
+            effect_ptr[0] = 0
+        except Exception:
+            pass
+
+    def _ole_paths(self, dataobj):
+        """从 OLE IDataObject 取 CF_HDROP 里的文件列表（纯 ctypes，不碰 Tk）"""
+        if not dataobj:
+            return []
+        try:
+            vt = ctypes.cast(dataobj, ctypes.POINTER(ctypes.c_void_p))[0]
+            arr = ctypes.cast(vt, ctypes.POINTER(ctypes.c_void_p))
+            GetDataProto = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p,
+                ctypes.POINTER(_OleFormatEtc), ctypes.POINTER(_OleStgMedium))
+            get_data = GetDataProto(arr[3])      # IDataObject::GetData 在 vtable[3]
+            fmt = _OleFormatEtc(cfFormat=15,      # CF_HDROP
+                                ptd=None, dwAspect=1,  # DVASPECT_CONTENT
+                                lindex=-1, tymed=1)    # TYMED_HGLOBAL
+            stg = _OleStgMedium()
+            hr = get_data(dataobj, ctypes.byref(fmt), ctypes.byref(stg))
+            if hr != 0:
+                return []
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.GlobalLock.argtypes = [ctypes.c_void_p]
+                k32.GlobalLock.restype = ctypes.c_void_p
+                k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+                addr = k32.GlobalLock(ctypes.c_void_p(stg.hGlobal))
+                if not addr:
+                    return []
+                try:
+                    # DROPFILES: DWORD pFiles; POINT pt; BOOL fNC; BOOL fWide; = 20 字节
+                    p_files, _px, _py, _fnc, f_wide = struct.unpack(
+                        "<Iiiii", ctypes.string_at(addr, 20))
+                    paths = []
+                    cur = addr + p_files
+                    if f_wide:
+                        while len(paths) < 100000:
+                            s = ctypes.wstring_at(cur)
+                            if not s:
+                                break
+                            paths.append(s.replace("/", os.sep))
+                            cur += (len(s) + 1) * 2
+                    else:
+                        while len(paths) < 100000:
+                            b = ctypes.string_at(cur)
+                            if not b:
+                                break
+                            paths.append(b.decode("mbcs", "replace").replace("/", os.sep))
+                            cur += len(b) + 1
+                    return paths
+                finally:
+                    k32.GlobalUnlock(ctypes.c_void_p(stg.hGlobal))
+            finally:
+                try:
+                    ole32 = ctypes.windll.ole32
+                    ole32.ReleaseStgMedium.argtypes = [ctypes.POINTER(_OleStgMedium)]
+                    ole32.ReleaseStgMedium.restype = None
+                    ole32.ReleaseStgMedium(ctypes.byref(stg))
+                except Exception:
+                    pass
+        except Exception:
+            return []
 
     # ---- 窗口过程
     def _wndproc(self, hwnd, msg, wparam, lparam):
@@ -4132,16 +4378,34 @@ class FileDropTarget:
         self._queue.append((int(pt.x), int(pt.y), paths))
 
     def _poll(self):
+        # 悬停：先处理离开/移动（DragOver 很密，只取最后一次坐标算落点）
+        try:
+            if self._hover_left:
+                self._hover_left = False
+                self._hover_pending = None
+                self.on_hover(None)
+            if self._hover_pending is not None:
+                x, y = self._hover_pending
+                self._hover_pending = None
+                self.on_hover(self.zone_at(x, y))
+        except Exception:
+            traceback.print_exc()
         while self._queue:
             x, y, paths = self._queue.pop(0)
             try:
+                self.on_hover(None)
                 self.on_drop(x, y, paths)
             except Exception:
                 traceback.print_exc()
         try:
-            self.root.after(120, self._poll)
+            self.root.after(60, self._poll)
         except Exception:
             pass
+
+
+def _s32(v):
+    v &= 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
 
 
 class SideNav(tk.Frame):
@@ -4565,7 +4829,7 @@ class _WinRARHelper(tk.Toplevel):
                       "或者点那里的【从 WinRAR 导入】把 WinRAR 里的密码整批搬过来。", "warn")
         if not self._resolve_archive():
             self._say("没认出来是哪个包 —— 没关系，点【自动试密码】我直接把密码喂给 "
-                      "WinRAR，让它自己判断对错（每条约 1.2 秒）；"
+                      "WinRAR，让它自己判断对错（每条约 0.2~0.4 秒）；"
                       "想快一点就点【浏览】把包选出来，那就走 7-Zip 校验。", "warn")
         try:
             self.grab_set()
@@ -4787,7 +5051,7 @@ class _WinRARHelper(tk.Toplevel):
         self._set_state("正在试…")
         if blind:
             self._say("=== 认不出包，改成直接喂给 WinRAR 试（%d 个密码，"
-                      "每条约 1 秒，比 7-Zip 慢但不用知道包在哪）===" % len(pwds))
+                      "每条约 0.2~0.4 秒，比 7-Zip 慢但不用知道包在哪）===" % len(pwds))
         else:
             self._say("=== 拿 %d 个密码试 %s ===" % (len(pwds), os.path.basename(path)))
         # 盯梢触发的那一轮必须回填 WinRAR，否则试出来也没人接手
@@ -5045,6 +5309,8 @@ class DisguiserApp(tk.Tk):
         self._clip_timer = None
         self._clip_value = None
         self.drop_zones = {}        # 拖放落点区域：carrier / payload / unpack / rename
+        self._drop_hover = None     # 当前拖放悬停高亮的区域（3.4 OLE 拖放）
+        self._drop_hover_saved = None   # (高亮控件, 原 highlightbackground)
 
         self._build_shell()
         self._build_pack_tab()
@@ -5081,7 +5347,9 @@ class DisguiserApp(tk.Tk):
         # 跟随系统时，Windows 里切了深/浅色，这边最多 3 秒后跟上
         self.after(1200, self._tick_theme)
         # 拖放要在窗口真正建好之后再挂（要拿 HWND）
-        self.drop = FileDropTarget(self, self._on_drop)
+        self.drop = FileDropTarget(self, self._on_drop,
+                                   on_hover=self._on_drop_hover,
+                                   zone_at=self._zone_at_screen)
         self.after(200, self.drop.install)
         # 3.3：启动 1.5 秒后后台查一次新版本（离线/失败静默，不拖慢启动）
         self.after(1500, self._start_update_check)
@@ -5122,6 +5390,65 @@ class DisguiserApp(tk.Tk):
                     return key
             w = getattr(w, "master", None)
         return None
+
+    def _zone_at_screen(self, x, y):
+        """屏幕坐标落在哪个拖放区域（OLE 拖放用）。
+
+        不依赖 WindowFromPoint：直接比每张卡片外框的屏幕矩形，且只认当前页面
+        可见（mapped）的卡片。整张卡片（含内边距）都算落点，比 _zone_at 只认
+        内层 Frame 宽松一点，拖到卡片边缘也能高亮 / 松手生效。
+        """
+        for key, zone in self.drop_zones.items():
+            try:
+                w = zone.master if getattr(zone, "master", None) is not None else zone
+                if not w.winfo_ismapped():
+                    continue
+                wx, wy = w.winfo_rootx(), w.winfo_rooty()
+                ww, wh = w.winfo_width(), w.winfo_height()
+                if ww > 1 and wh > 1 and wx <= x < wx + ww and wy <= y < wy + wh:
+                    return key
+            except Exception:
+                continue
+        return None
+
+    def _zone_hl_widget(self, key):
+        """返回该区域负责显示悬停描边的控件（区域自己或外层卡片）"""
+        zone = self.drop_zones.get(key)
+        if zone is None:
+            return None
+        for w in (zone, getattr(zone, "master", None)):
+            if w is None:
+                continue
+            try:
+                w.cget("highlightbackground")
+                return w
+            except Exception:
+                continue
+        return None
+
+    def _drop_hover_clear(self):
+        if self._drop_hover_saved is not None:
+            w, old = self._drop_hover_saved
+            self._safe_conf(w, "highlightbackground", old)
+        self._drop_hover = None
+        self._drop_hover_saved = None
+
+    def _on_drop_hover(self, zone):
+        """OLE DragEnter / DragOver / DragLeave 折算出的悬停区域（Tk 线程）"""
+        if zone == self._drop_hover:
+            return
+        self._drop_hover_clear()
+        w = self._zone_hl_widget(zone)
+        if w is None:
+            return
+        try:
+            old = str(w.cget("highlightbackground"))
+            w.configure(highlightbackground=ACCENT)
+            self._drop_hover = zone
+            self._drop_hover_saved = (w, old)
+        except Exception:
+            self._drop_hover = None
+            self._drop_hover_saved = None
 
     @staticmethod
     def _expand_paths(paths, sub=True):
@@ -5172,11 +5499,15 @@ class DisguiserApp(tk.Tk):
             pass
 
     def _on_drop(self, x, y, paths):
-        """WM_DROPFILES 的落点分派（已被 FileDropTarget 转到 Tk 线程）"""
+        """拖放落点分派（WM_DROPFILES / OLE Drop 都已由 FileDropTarget 转到 Tk 线程）"""
+        self._drop_hover_clear()
         paths = [p for p in paths if os.path.exists(p)]
         if not paths:
             return
         zone = self._zone_at(x, y)
+        if zone is None:
+            # OLE Drop 给的坐标是屏幕坐标、且落点可能落在卡片边距上：用矩形兜底
+            zone = self._zone_at_screen(x, y)
 
         if zone == "carrier":
             f = next((p for p in paths if os.path.isfile(p)), None)
@@ -5536,16 +5867,18 @@ class DisguiserApp(tk.Tk):
         return tree.insert("", "end", values=values, tags=odd + tuple(tags))
 
     def _card(self, parent, title=None, hint=None):
-        """统一风格的卡片：细边框 + 18px 内边距 + 标题行"""
+        """统一风格的卡片：细边框 + 紧凑内边距（3.4 起 12px）+ 标题行"""
         outer = tk.Frame(parent, bg=CARD, highlightthickness=1,
                          highlightbackground=BORDER, highlightcolor=BORDER,
                          bd=0)
-        outer.pack(fill="x", pady=(0, S(12)))
+        # 3.4：内边距 16→12、标题下边距 12→8、卡片间距 12→10，给改名/密码页腾出
+        # 一屏余量（5 个页面一起受益，不用再靠"差几像素"硬撑）。
+        outer.pack(fill="x", pady=(0, S(10)))
         inner = ttk.Frame(outer, style="Card.TFrame")
-        inner.pack(fill="x", padx=S(18), pady=S(16))
+        inner.pack(fill="x", padx=S(18), pady=S(12))
         if title:
             head = ttk.Frame(inner, style="Card.TFrame")
-            head.pack(fill="x", pady=(0, S(12)))
+            head.pack(fill="x", pady=(0, S(8)))
             # 标题前一条 3px 强调竖条，跟侧栏选中的那条保持一致
             tk.Frame(head, bg=ACCENT, width=S(3), height=S(13)).pack(
                 side="left", padx=(0, S(9)))
@@ -5779,8 +6112,9 @@ class DisguiserApp(tk.Tk):
         left.grid(row=0, column=0, sticky="nsew", padx=(0, S(7)))
         right.grid(row=0, column=1, sticky="nsew", padx=(S(7), 0))
 
-        # ① 选文件
-        c = self._card(left, "① 选择要改名的文件")
+        # ① 选文件（3.4 重排：文件计数从卡片底部挪到标题右侧，底部那行整个省掉）
+        c = self._card(left, "① 选择要改名的文件", hint="还没有选文件")
+        self.lbl_rn_files = c.winfo_children()[0].winfo_children()[-1]
         self.drop_zones["rename"] = c
         box = ttk.Frame(c, style="Card.TFrame")
         box.pack(fill="x")
@@ -5807,11 +6141,6 @@ class DisguiserApp(tk.Tk):
         self.var_rn_sub = tk.BooleanVar(value=True)
         ttk.Checkbutton(btns, text="含子文件夹", variable=self.var_rn_sub).pack(
             fill="x", pady=(S(4), 0))
-
-        self.lbl_rn_files = ttk.Label(
-            c, text="还没有选文件：点右边【添加文件】或【添加文件夹】",
-            style="MutedCard.TLabel")
-        self.lbl_rn_files.pack(anchor="w", pady=(S(6), 0))
 
         # ② 规则
         c = self._card(right, "② 规则", hint="两条都留空就不改")
@@ -5963,8 +6292,7 @@ class DisguiserApp(tk.Tk):
         if self.rn_files:
             self.lbl_rn_files.configure(text="已选 %d 个文件" % len(self.rn_files))
         else:
-            self.lbl_rn_files.configure(
-                text="还没有选文件：点右边【添加文件】或【添加文件夹】")
+            self.lbl_rn_files.configure(text="还没有选文件")
         self.rn_refresh_plan()
 
     # ---------------------------------------- 批量改名：规则
@@ -6212,7 +6540,7 @@ class DisguiserApp(tk.Tk):
     ③ 点【自动试密码】。命中就把密码填回 WinRAR 并按下确定，WinRAR 接着解压。
   · **认不出是哪个包也行**：三层都没认出来时，不再让你去手动选路径，而是**直接把密码
     一条条喂给 WinRAR**，让它自己判断对错（密码框就在屏幕上，这就是「盲试」）。
-    代价是慢一点：每条约 1.2 秒，37 条密码大概 45 秒；认得出包时还是走 7-Zip，毫秒级。
+    代价是慢一点（v3.4 提速后每条约 0.2~0.4 秒，37 条约 10 秒）；认得出包时还是走 7-Zip，毫秒级。
     盲试的前提是 **密码框已经弹出来了**，没弹就没地方喂。
   · 认出了名字但路径没找到时，状态行会写「WinRAR 要开：xxx.rar」——这时也可以点
     【浏览】手动选，比盲试快得多。
@@ -6620,6 +6948,14 @@ class DisguiserApp(tk.Tk):
         t = self.tab_vault.inner
         self._page_head(t, "常用密码", "存起来、双击复制，还能一键试出压缩包是哪个密码")
 
+        # 试对之后的排序策略：默认上移一位。3.4 重排：勾选放到搜索行右侧，
+        # 「全选/计数」也并进搜索行，原来独占的一行整行省掉。
+        _pm = load_settings().get("vault_promote") or "one"
+        if _pm not in PROMOTE_MODES:
+            _pm = "one"
+        self.var_vtop = tk.BooleanVar(value=(_pm == "top"))
+        self.var_vpromote = tk.BooleanVar(value=(_pm == "one"))
+
         c = self._card(t, "密码库（双击任意一行 = 直接复制那个密码）")
         # 整张卡片都接拖入：拖进来的文件直接当成「要测密码的那个压缩包」
         self.drop_zones["vault"] = c
@@ -6647,6 +6983,23 @@ class DisguiserApp(tk.Tk):
         self.var_vautoclear = tk.BooleanVar(value=True)
         ttk.Checkbutton(r, text="复制后 60 秒自动清空剪贴板",
                         variable=self.var_vautoclear).pack(side="left", padx=(18, 0))
+        # 3.4 重排：全选和已选计数并到搜索行，省掉原来单独占的一行（约 36px）
+        ttk.Frame(r, style="Card.TFrame", width=S(10)).pack(side="left")
+        self.var_select_all = tk.BooleanVar(value=False)
+        self.chk_all = ttk.Checkbutton(
+            r, text="全选", variable=self.var_select_all,
+            command=self._vault_select_all)
+        self.chk_all.pack(side="left")
+        self.lbl_sel = ttk.Label(r, text="", style="MutedCard.TLabel")
+        self.lbl_sel.pack(side="left", padx=(S(10), 0))
+        # 排序勾选贴搜索行右侧（先 pack 的靠右，所以顺序反过来写）
+        ttk.Checkbutton(r, text="直接置顶", variable=self.var_vtop,
+                        command=lambda: self._promote_changed(
+                            "top", self.var_vtop.get())).pack(side="right")
+        ttk.Checkbutton(r, text="试对后上移一位", variable=self.var_vpromote,
+                        command=lambda: self._promote_changed(
+                            "one", self.var_vpromote.get())).pack(
+            side="right", padx=(0, S(12)))
 
         # 列表 + 竖向滚动条，放在同一个容器里
         vwrap = ttk.Frame(c, style="Card.TFrame")
@@ -6669,32 +7022,6 @@ class DisguiserApp(tk.Tk):
         self.vtree.bind("<<TreeviewSelect>>", lambda ev: self._vault_select_sync())
         self.vault_view = []
 
-        # 全选
-        row2 = ttk.Frame(c, style="Card.TFrame")
-        row2.pack(fill="x", pady=(S(8), 0))
-        self.var_select_all = tk.BooleanVar(value=False)
-        self.chk_all = ttk.Checkbutton(
-            row2, text="全选", variable=self.var_select_all,
-            command=self._vault_select_all)
-        self.chk_all.pack(side="left")
-        self.lbl_sel = ttk.Label(row2, text="", style="MutedCard.TLabel")
-        self.lbl_sel.pack(side="left", padx=(S(12), 0))
-
-        # 试对之后的排序策略：默认上移一位（先 pack 的靠右，所以顺序要反过来写）
-        _pm = load_settings().get("vault_promote") or "one"
-        if _pm not in PROMOTE_MODES:
-            _pm = "one"
-        self.var_vtop = tk.BooleanVar(value=(_pm == "top"))
-        self.var_vpromote = tk.BooleanVar(value=(_pm == "one"))
-        ttk.Checkbutton(row2, text="直接置顶", variable=self.var_vtop,
-                        command=lambda: self._promote_changed(
-                            "top", self.var_vtop.get())).pack(side="right")
-        ttk.Checkbutton(row2, text="试对后上移一位", variable=self.var_vpromote,
-                        command=lambda: self._promote_changed(
-                            "one", self.var_vpromote.get())).pack(
-            side="right", padx=(0, S(14)))
-        self.vault_sel_update_label()
-
         row = ttk.Frame(c, style="Card.TFrame")
         row.pack(fill="x", pady=(S(8), 0))
         for txt, fn in [("新增", self.vault_add), ("编辑", self.vault_edit),
@@ -6710,6 +7037,7 @@ class DisguiserApp(tk.Tk):
             side="left", padx=(S(8), 0))
         ttk.Button(row, text="合并重复", style="Ghost.TButton",
                    command=self.vault_merge_dups).pack(side="left", padx=(S(8), 0))
+        self.vault_sel_update_label()
 
         # 导入 / 导出单独一行，避免窗口窄的时候挤出去
         row3 = ttk.Frame(c, style="Card.TFrame")

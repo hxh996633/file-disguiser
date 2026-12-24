@@ -189,6 +189,12 @@ def make_hdrop(paths, x=10, y=20):
     header = 20
     total = header + len(data)
     k32 = ctypes.windll.kernel32
+    # 64 位下必须声明 restype/argtypes，否则指针被截成 32 位会直接写 0 地址崩溃
+    k32.GlobalAlloc.restype = ctypes.c_void_p
+    k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalLock.argtypes = [ctypes.c_void_p]
+    k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     h = k32.GlobalAlloc(0x0042, total)          # MOVEABLE | ZEROINIT
     ptr = k32.GlobalLock(h)
     ctypes.memmove(ptr, struct.pack("<IiiII", header, x, y, 0, 1), header)
@@ -231,7 +237,8 @@ try:
     zx, zy = center("payload")
     h = make_hdrop([f1, f3], zx - origin.x, zy - origin.y)
     app.payload = []
-    u.PostMessageW(ctypes.c_void_p(hwnd), D.FileDropTarget.WM_DROPFILES, h, 0)
+    # 用声明过原型的 _post_msg：wParam 在 x64 是 64 位，裸 PostMessageW 会截断句柄
+    D._post_msg()(hwnd, D.FileDropTarget.WM_DROPFILES, h, None)
     for _ in range(40):
         app.update()
         time.sleep(0.05)

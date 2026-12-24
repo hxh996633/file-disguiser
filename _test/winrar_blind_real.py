@@ -92,10 +92,15 @@ def main():
         time.sleep(0.2)
         if D._winrar_pwd_dialog()["hwnd"]:
             break
+    t_all = time.time()
     kind2, pwd2, tried2 = D.winrar_blind_try(["bad-a", "bad-b"],
                                              log=lambda s, t=None: None)
-    print("== 全错结果 == %s %r 试了 %d 条" % (kind2, pwd2, tried2))
+    dt_all = time.time() - t_all
+    print("== 全错结果 == %s %r 试了 %d 条 耗时 %.2fs（%.2fs/条）" % (
+        kind2, pwd2, tried2, dt_all, dt_all / max(tried2, 1)))
     chk(kind2 == "miss" and tried2 == 2, "全错的密码返回 miss，没误报")
+    # 3.4：盲试提速后每条错密码约 0.2 秒（旧版约 1.1 秒）。留足波动余量，2 条应在 1 秒内。
+    chk(dt_all < 1.0, "2 条错密码盲试耗时 %.2fs < 1.0s（3.4 提速生效）" % dt_all)
     p2.terminate()
 
     # 6. .7z：错一次 WinRAR 就不给第二次机会 —— 必须如实报错，不能谎报「全试过了」
