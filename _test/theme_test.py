@@ -144,7 +144,7 @@ ck(data.get("theme") == "auto", "存的是 mode=auto：%s" % data)
 ck(D.load_settings().get("theme") == "auto", "重新读出来还是 auto")
 
 print("== 8. 主题切换不影响数据 ==")
-ck(len(app.nb.pages) == 5, "五个页面都还在")
+ck(len(app.nb.pages) == 6, "六个页面都还在")
 ck(app.lst.winfo_exists() and app.vtree.winfo_exists(), "控件没有被重建/销毁")
 
 print("== 9. 跟随系统：系统变了要自动跟上 ==")

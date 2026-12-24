@@ -88,7 +88,7 @@ _SUFFIX = "" if not _forced else "_" + _forced
 
 pages = [("pack", app.tab_pack), ("unpack", app.tab_unpack),
          ("rename", app.tab_rename), ("vault", app.tab_vault),
-         ("help", app.tab_help)]
+         ("github", app.tab_github), ("help", app.tab_help)]
 
 # 造点数据，截图不至于太空
 app._rn_add([os.path.join(os.path.dirname(HERE), "disguise_app.py")])

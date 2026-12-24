@@ -35,10 +35,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 APP_NAME = "文件伪装器"
-APP_VERSION = "3.4"
+APP_VERSION = "3.5"
 
 # 3.3：启动后后台查一次最新 Release（只读公开 API，离线/失败静默）
 UPDATE_API = "https://api.github.com/repos/hxh996633/file-disguiser/releases/latest"
+# 3.5：软件更新直接走 GitHub Release 附件；GitHub 链接单独一页展示
+GITHUB_REPO_URL = "https://github.com/hxh996633/file-disguiser"
+GITHUB_RELEASES_URL = GITHUB_REPO_URL + "/releases"
+GITHUB_ISSUES_URL = GITHUB_REPO_URL + "/issues"
 
 # ---------------------------------------------------------------- 常量
 
@@ -938,8 +942,64 @@ def version_newer(tag, cur):
     return version_tuple(tag) > version_tuple(cur)
 
 
-def check_latest_release(timeout=4.0):
-    """查 GitHub 最新 Release 的 tag。离线 / 超时 / 任何异常一律返回 ("", "")，静默。"""
+def pick_release_exe_asset(assets):
+    """从 GitHub Release 的 assets 里挑出要下载的 exe：
+    优先名字里带 vault 的（含密码库的附件），其次任意 .exe。没有返回 None。"""
+    exes = []
+    for a in assets or []:
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name") or "")
+        url = str(a.get("browser_download_url") or "")
+        if name.lower().endswith(".exe") and url:
+            try:
+                size = int(a.get("size") or 0)
+            except Exception:
+                size = 0
+            exes.append({"name": name, "url": url, "size": size})
+    if not exes:
+        return None
+    for a in exes:
+        if "vault" in a["name"].lower():
+            return a
+    return exes[0]
+
+
+def _fetch_latest_release_html(timeout=5.0):
+    """GitHub API 不可用时（例如 403 rate limit）的兜底：
+    请求 Releases 的 /releases/latest（不经过 API），跟随跳转拿到 tag，
+    再按发布约定拼出附件直链 FileDisguiser-<tag>-win64-vault.exe。"""
+    try:
+        import urllib.request
+        import urllib.parse
+        req = urllib.request.Request(
+            GITHUB_RELEASES_URL + "/latest",
+            headers={"User-Agent": "FileDisguiser/%s" % APP_VERSION}, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            final = r.geturl() or ""
+        m = re.search(r"/releases/tag/([^/?#]+)", final)
+        if not m:
+            return None
+        tag = urllib.parse.unquote(m.group(1)).strip()
+        if not tag:
+            return None
+        name = "FileDisguiser-%s-win64-vault.exe" % tag
+        return {
+            "tag": tag,
+            "html_url": "%s/tag/%s" % (GITHUB_RELEASES_URL, tag),
+            "notes": "", "published": "",
+            "asset": {"name": name,
+                      "url": "%s/releases/download/%s/%s" % (GITHUB_REPO_URL, tag, name),
+                      "size": 0},
+        }
+    except Exception:
+        return None
+
+
+def fetch_latest_release(timeout=5.0):
+    """查 GitHub 最新 Release，返回 dict(tag/html_url/notes/published/asset)；
+    离线 / 超时 / 任何异常返回 None（静默）。asset 是 pick_release_exe_asset 的结果。
+    API 被限流（403）或返回空 tag 时退到 _fetch_latest_release_html() 兜底。"""
     try:
         import urllib.request
         req = urllib.request.Request(
@@ -947,9 +1007,123 @@ def check_latest_release(timeout=4.0):
                                  "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", "ignore"))
-        return (data.get("tag_name") or "").strip(), (data.get("html_url") or "")
+        tag = (data.get("tag_name") or "").strip()
+        if not tag:
+            return _fetch_latest_release_html(timeout)
+        return {
+            "tag": tag,
+            "html_url": data.get("html_url") or (GITHUB_RELEASES_URL + "/tag/" + tag),
+            "notes": (data.get("body") or "").strip(),
+            "published": data.get("published_at") or "",
+            "asset": pick_release_exe_asset(data.get("assets") or []),
+        }
     except Exception:
+        return _fetch_latest_release_html(timeout)
+
+
+def check_latest_release(timeout=4.0):
+    """查 GitHub 最新 Release 的 tag。离线 / 超时 / 任何异常一律返回 ("", "")，静默。"""
+    rel = fetch_latest_release(timeout)
+    if not rel:
         return "", ""
+    return rel["tag"], rel["html_url"]
+
+
+def _looks_like_pe(data):
+    """是不是 Windows 可执行文件（MZ 头 + 大于 1MB，挡住下到错误页面/半截文件）"""
+    return (isinstance(data, (bytes, bytearray)) and len(data) > 1024 * 1024
+            and data[:2] == b"MZ")
+
+
+def download_release_asset(url, dest_path, progress=None, cancel=None, timeout=30.0,
+                           expect_size=0):
+    """从 GitHub Release 附件直链下载到 dest_path（先写 .part，完整了再改名）。
+
+    progress(已下载, 总字节或 0)；cancel() 为真时中止；expect_size>0 时校验大小。
+    返回文件字节数；失败抛 RuntimeError（带中文原因）。"""
+    import urllib.request
+    if not url:
+        raise RuntimeError("没有下载链接")
+    part = dest_path + ".part"
+    done = 0
+    total = int(expect_size or 0)
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "FileDisguiser/%s" % APP_VERSION,
+            "Accept": "application/octet-stream"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            cl = r.headers.get("Content-Length")
+            if cl and str(cl).isdigit():
+                total = int(cl)
+            with open(part, "wb") as fo:
+                while True:
+                    if cancel and cancel():
+                        raise RuntimeError("已取消")
+                    chunk = r.read(64 * 1024)
+                    if not chunk:
+                        break
+                    fo.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, total)
+        if done <= 0:
+            raise RuntimeError("下载到的文件是空的")
+        if expect_size and done != int(expect_size):
+            raise RuntimeError("下载不完整（%d / %d 字节）" % (done, int(expect_size)))
+        os.replace(part, dest_path)
+        return done
+    except Exception:
+        try:
+            if os.path.isfile(part):
+                os.remove(part)
+        except Exception:
+            pass
+        raise
+
+
+def update_tmp_bytes(new_data, old_items):
+    """拼出要替换回 exe 的新字节：新 exe 先剥掉自带的 FDSELF 尾缀；
+    旧程序里有自存密码库（old_items 非 None）就把它接在新 exe 尾巴上，升级不丢密码。
+
+    返回 (bytes, carried)。"""
+    cut = _self_cut_len(new_data)
+    body = bytes(new_data[:cut])
+    if old_items is None:
+        return body, False
+    return body + _self_build_tail(old_items), True
+
+
+def prepare_update_tmp(downloaded_path, tmp_path, old_items=None):
+    """把下载好的新 exe 处理成待替换的 tmp。返回 (ok, msg, carried_count_or_None)。"""
+    try:
+        with open(downloaded_path, "rb") as f:
+            data = f.read()
+    except Exception as e:
+        return False, "读不到下载的文件：%s" % e, None
+    if data[:2] != b"MZ":
+        return False, "下载到的不是有效的 Windows 程序（可能下到了错误页面）", None
+    if len(data) <= 1024 * 1024:
+        return False, "下载的文件太小（%s），不像是完整的程序" % human_size(len(data)), None
+    body, carried = update_tmp_bytes(data, old_items)
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(body)
+    except Exception as e:
+        return False, "写不进临时文件：%s" % e, None
+    if carried:
+        n = len(old_items or [])
+        return True, "已保留软件内密码库 %d 条" % n, n
+    return True, "新版本将使用其内置密码库", None
+
+
+def open_url(url):
+    """用系统默认浏览器打开链接"""
+    try:
+        import webbrowser
+        webbrowser.open(url)
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- 高清打包流程
@@ -1678,6 +1852,11 @@ def _recover_pending_on_start():
         tmp = _self_tmp_path(exe)
         if os.path.isfile(tmp):
             os.remove(tmp)          # 上次写了一半 / 被占没替换成功的临时文件
+        # 3.5：更新下载中断 / 失败留下的半截文件
+        for suf in (".update.dl", ".update.dl.part"):
+            p = exe + suf
+            if os.path.isfile(p):
+                os.remove(p)
     except Exception:
         pass
     items = _journal_read()
@@ -1831,13 +2010,14 @@ def _commit_self_if_pending(pid=None):
     return _self_commit_pending(tmp, _journal_path(), pid=pid)
 
 
-def _self_commit_pending(tmp, journal="", pid=None):
+def _self_commit_pending(tmp, journal="", pid=None, restart=False):
     """拉起自更新助手（powershell 跑 selfcommit_helper.ps1）：等本进程退出后把 tmp
     替换回 exe、删掉 journal。返回是否成功发起。
 
+    restart=True（3.5 软件更新用）：替换完成后助手再把新 exe 打开。
     为什么必须是独立进程：任何「正在运行的进程」的 image 文件都被 Windows 锁着，
-    主 exe 自己改不了自己。参数：主进程 PID、tmp、exe、journal（可空）。
-    3.2 起助手是随包的一个 ~1KB PowerShell 脚本（用系统自带的 powershell 执行），
+    主 exe 自己改不了自己。参数：主进程 PID、tmp、exe、journal（可空）、restart(1/0)。
+    3.2 起助手是随包的一个 ~1.6KB PowerShell 脚本（用系统自带的 powershell 执行），
     不再是单独的 7MB PyInstaller exe —— 那个是主 exe 体积的大头。
     """
     exe = _self_exe_path()
@@ -1858,7 +2038,8 @@ def _self_commit_pending(tmp, journal="", pid=None):
             pass
         args = [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                 "-WindowStyle", "Hidden", "-File", helper,
-                str(int(pid) if pid else os.getpid()), tmp, exe, journal or ""]
+                str(int(pid) if pid else os.getpid()), tmp, exe, journal or "",
+                "1" if restart else "0"]
         subprocess.Popen(args, **kw)
         return True
     except Exception:
@@ -5317,6 +5498,7 @@ class DisguiserApp(tk.Tk):
         self._build_unpack_tab()
         self._build_rename_tab()
         self._build_vault_tab()
+        self._build_github_tab()
         self._build_help_tab()
         if self.vault_err:
             self._write(self.txt_vault,
@@ -5674,7 +5856,9 @@ class DisguiserApp(tk.Tk):
                                    font=(FONT, 9), cursor="hand2")
         self.lbl_update.pack(side="left", padx=(S(14), 0))
         self.lbl_update.bind("<Button-1>", self._open_update)
-        self._update_url = ""
+        # 3.5：最近一次查到的 Release 信息（fetch_latest_release 的结果）；None = 还没查到/失败
+        self._rel = None
+        self._updating = False          # 正在下载/替换（防重复点）
         self.lbl_status_r = tk.Label(bar, text="", bg=NAV, fg=MUTED2,
                                      font=(FONT, 8))
         self.lbl_status_r.pack(side="right", padx=S(20))
@@ -5699,15 +5883,17 @@ class DisguiserApp(tk.Tk):
         self.tab_unpack = ScrollPage(area)
         self.tab_rename = ScrollPage(area)
         self.tab_vault = ScrollPage(area)
+        self.tab_github = ScrollPage(area)      # 3.5：GitHub 链接 + 软件更新
         self.tab_help = ScrollPage(area)
         for pg in (self.tab_pack, self.tab_unpack, self.tab_rename,
-                   self.tab_vault, self.tab_help):
+                   self.tab_vault, self.tab_github, self.tab_help):
             pg.grid(row=0, column=0, sticky="nsew")
 
         self.nb.add(self.tab_pack, "伪装")
         self.nb.add(self.tab_unpack, "还原")
         self.nb.add(self.tab_rename, "批量改名")
         self.nb.add(self.tab_vault, "常用密码")
+        self.nb.add(self.tab_github, "GitHub 与更新")
         self.nb.add(self.tab_help, "帮助与说明")
 
         # 侧栏底部：内置组件状态（小标题 + 圆点 + 名称状态）
@@ -5769,29 +5955,245 @@ class DisguiserApp(tk.Tk):
         except Exception:
             pass
 
-    # -------------------------------------------------- 3.3 新版本提示
+    # -------------------------------------------------- 3.5 新版本提示 / 软件更新
     def _open_update(self, e=None):
-        if self._update_url:
-            try:
-                import webbrowser
-                webbrowser.open(self._update_url)
-            except Exception:
-                pass
+        """状态栏的「有新版本」点一下 → 跳到「GitHub 与更新」页"""
+        try:
+            self.nb.select(self.tab_github)
+        except Exception:
+            pass
 
     def _start_update_check(self):
-        """后台查一次最新 Release；有新版本才往界面丢一条 update 消息。"""
+        """启动 1.5 秒后后台查一次最新 Release（离线/失败静默）。"""
         if os.environ.get("FD_SKIP_UPDATE"):
             return
 
         def work():
             try:
-                tag, url = check_latest_release()
-                if tag and version_newer(tag, APP_VERSION):
-                    self.q.put(("update", tag, url))
+                rel = fetch_latest_release()
+                if rel:
+                    self.q.put(("update", rel))
             except Exception:
                 pass
 
         threading.Thread(target=work, daemon=True).start()
+
+    def check_update_clicked(self):
+        """【检查更新】：手动查一次 GitHub（失败给提示，不弹窗）。"""
+        if self._updating:
+            return
+        try:
+            self.btn_up_check.configure(state="disabled")
+            self.lbl_up_state.configure(text="正在连接 GitHub 检查最新版本…")
+        except Exception:
+            pass
+        self._status("正在检查更新…", "busy")
+
+        def work():
+            try:
+                rel = fetch_latest_release(timeout=6.0)
+            except Exception:
+                rel = None
+            self.q.put(("update_check", rel))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_update_info(self, rel, manual=False):
+        """拿到 Release 信息后刷新页面控件与状态栏（auto / 手动共用）。"""
+        if not isinstance(rel, dict) or not rel.get("tag"):
+            if manual:
+                self._check_update_failed()
+            return
+        self._rel = rel
+        tag = rel.get("tag") or ""
+        newer = version_newer(tag, APP_VERSION)
+        asset = rel.get("asset") or None
+        frozen = bool(_self_exe_path())
+        try:
+            self.lbl_up_latest.configure(text="最新版本：%s" % tag)
+            if asset:
+                self.var_up_url.set(asset["url"])
+                self.lbl_up_asset.configure(
+                    text="下载附件（GitHub 直链）：%s　%s" % (
+                        asset["name"], human_size(asset.get("size") or 0)))
+            else:
+                self.var_up_url.set(rel.get("html_url") or GITHUB_RELEASES_URL)
+                self.lbl_up_asset.configure(
+                    text="这个版本没有可下载的 exe 附件，请点【打开发布页】手动下载")
+            if newer:
+                self.lbl_up_state.configure(
+                    text="发现新版本 %s（当前 v%s）。点【下载并更新】从 GitHub 直接下载%s。"
+                         % (tag, APP_VERSION,
+                            "，替换后自动重启（保留软件内密码库）" if frozen
+                            else "；源码运行只下载到临时目录、不替换自身"))
+                self.lbl_update.configure(text="有新版本 %s，点此更新" % tag)
+                self._status("发现新版本 %s" % tag, "ok")
+            else:
+                self.lbl_up_state.configure(
+                    text=("已是最新版本（v%s）。" % APP_VERSION) if manual
+                    else "当前 v%s 已是最新（GitHub 最新 %s）。" % (APP_VERSION, tag))
+                self.lbl_update.configure(text="")
+                if manual:
+                    self._status("已是最新版本", "ok")
+        except Exception:
+            pass
+        self._refresh_update_buttons()
+
+    def _check_update_failed(self):
+        try:
+            self.lbl_up_state.configure(
+                text="检查失败：连不上 GitHub（网络或代理问题）。稍后再试，或点【打开发布页】手动下载。")
+        except Exception:
+            pass
+        self._status("检查更新失败（连不上 GitHub）", "warn")
+        self._refresh_update_buttons()
+
+    def _refresh_update_buttons(self):
+        rel = self._rel or {}
+        asset = rel.get("asset") or {}
+        newer = bool(rel.get("tag")) and version_newer(rel.get("tag"), APP_VERSION)
+        busy = self._updating
+        try:
+            self.btn_up_check.configure(state=("disabled" if busy else "normal"))
+            can = (not busy) and newer and bool(asset.get("url"))
+            self.btn_up_go.configure(state=("normal" if can else "disabled"))
+            self.pb_up.configure(style=("TProgressbar" if busy else "Idle.TProgressbar"))
+        except Exception:
+            pass
+
+    def _copy_url(self, url, what="链接"):
+        url = (url or "").strip()
+        if not url:
+            return
+        ok = False
+        try:
+            ok = bool(set_clipboard_text(url))
+        except Exception:
+            ok = False
+        self._status(("已复制%s到剪贴板" if ok else "复制失败") % what,
+                     "ok" if ok else "warn")
+
+    def _copy_update_url(self):
+        self._copy_url(self.var_up_url.get(), "下载链接")
+
+    def start_update(self):
+        """【下载并更新】：从 GitHub Release 附件直链下载新 exe → 校验 → 替换自身 → 重启。"""
+        if self._updating:
+            return
+        rel = self._rel or {}
+        tag = rel.get("tag") or ""
+        asset = rel.get("asset") or {}
+        if not tag or not version_newer(tag, APP_VERSION):
+            messagebox.showinfo(APP_NAME, "当前已经是最新版本（v%s）。" % APP_VERSION)
+            return
+        if not asset.get("url"):
+            open_url(rel.get("html_url") or GITHUB_RELEASES_URL)
+            return
+        exe = _self_exe_path()
+        msg = ("从 GitHub 下载并更新到 %s？\n\n当前版本：v%s\n新版本：%s\n下载文件：%s（%s）\n下载链接：%s\n\n"
+               % (tag, APP_VERSION, tag, asset.get("name") or "",
+                  human_size(asset.get("size") or 0), asset["url"]))
+        if exe:
+            msg += "更新包会保留软件里已存的密码库（写在新 exe 尾部），替换完成后自动重新打开。"
+        else:
+            msg += "当前是源码运行模式：只下载到临时目录，不会替换自身。"
+        if not messagebox.askyesno(APP_NAME, msg):
+            return
+        dest = (exe + ".update.dl") if exe else os.path.join(
+            tempfile.gettempdir(), asset.get("name") or "FileDisguiser-update.exe")
+        self._updating = True
+        self._refresh_update_buttons()
+        self.pb_up["value"] = 0
+        self.lbl_up_state.configure(text="正在从 GitHub 下载 %s …" % (asset.get("name") or ""))
+        self._status("正在下载新版本…", "busy")
+        url = asset["url"]
+        expect = int(asset.get("size") or 0)
+
+        def work():
+            try:
+                n = download_release_asset(
+                    url, dest, timeout=30.0, expect_size=expect,
+                    progress=lambda d, t: self.q.put(("update_prog", d, t)),
+                    cancel=lambda: not self._updating)
+                self.q.put(("update_dl_done", rel, dest, n))
+            except Exception as e:
+                self.q.put(("update_dl_fail", str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_update_download(self, rel, dl, n):
+        """下载完成：校验 + 接上自存密码库尾缀 → 交给助手替换并重启。"""
+        global _pending_self_items
+        exe = _self_exe_path()
+        if not exe:
+            self._updating = False
+            self.pb_up["value"] = 100
+            self.lbl_up_state.configure(text="已下载到：%s（源码运行模式，不替换自身）" % dl)
+            self._status("新版本已下载", "ok")
+            self._refresh_update_buttons()
+            try:
+                messagebox.showinfo(APP_NAME, "新版本 exe 已下载到：\n%s\n\n"
+                                    "当前是源码运行模式，不会替换自身。" % dl)
+            except Exception:
+                pass
+            return
+        old_items = (_pending_self_items if _pending_self_items is not None
+                     else _read_self_vault())
+        tmp = _self_tmp_path(exe)
+        ok, msg, _carried = prepare_update_tmp(dl, tmp, old_items)
+        try:
+            if os.path.isfile(dl):
+                os.remove(dl)
+        except Exception:
+            pass
+        if not ok:
+            self._update_failed(msg)
+            return
+        launched = _self_commit_pending(tmp, _journal_path(), pid=os.getpid(), restart=True)
+        if not launched:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            self._update_failed("没能启动更新助手（exe 所在目录可能不可写，或缺少 selfcommit_helper.ps1）")
+            return
+        _pending_self_items = None      # 已写进 tmp 尾部，退出时别再提交一次
+        self._updating = False
+        self.pb_up["value"] = 100
+        self.lbl_up_state.configure(text="下载完成（%s）。%s，正在替换并重启…" % (human_size(n), msg))
+        self._status("更新已就绪，程序马上重启…", "ok")
+        self.after(400, self._quit_for_update)
+
+    def _update_failed(self, msg):
+        self._updating = False
+        try:
+            self.pb_up["value"] = 0
+            self.lbl_up_state.configure(text="更新失败：%s" % msg)
+        except Exception:
+            pass
+        self._status("更新失败", "err")
+        self._refresh_update_buttons()
+        exe = _self_exe_path()
+        if exe:
+            for suf in (".update.dl", ".update.dl.part"):
+                p = exe + suf
+                try:
+                    if os.path.isfile(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+        try:
+            messagebox.showerror(APP_NAME, "更新失败：%s\n\n可以点【打开发布页】手动下载新的 exe 覆盖本程序。" % msg)
+        except Exception:
+            pass
+
+    def _quit_for_update(self):
+        """替换助手已拉起：关掉主窗口结束本进程，助手等进程退出后替换并重启。"""
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
     def _fit_window(self):
         """按内容实际所需尺寸调整窗口，并居中（不超过屏幕可用高度）"""
@@ -6414,6 +6816,70 @@ class DisguiserApp(tk.Tk):
             except Exception:
                 pass
 
+    # -------------------------------------------------- GitHub 与更新页（3.5）
+    def _build_github_tab(self):
+        t = self.tab_github.inner
+        self._page_head(t, "GitHub 与更新", "更新直接从 GitHub 下载；项目链接也在这里")
+
+        # ① 软件更新
+        c = self._card(t, "① 软件更新", hint="当前版本 v" + APP_VERSION)
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x")
+        ttk.Label(row, text="当前版本：v%s" % APP_VERSION, style="Card.TLabel").pack(side="left")
+        self.lbl_up_latest = ttk.Label(row, text="最新版本：尚未检查", style="Card.TLabel")
+        self.lbl_up_latest.pack(side="left", padx=(S(18), 0))
+        self.lbl_up_state = ttk.Label(
+            c, text="启动时会自动检查一次；也可以点【检查更新】。",
+            style="MutedCard.TLabel")
+        self.lbl_up_state.pack(anchor="w", pady=(S(8), 0))
+        lrow = ttk.Frame(c, style="Card.TFrame")
+        lrow.pack(fill="x", pady=(S(8), 0))
+        ttk.Label(lrow, text="下载链接", style="Card.TLabel").pack(side="left")
+        self.var_up_url = tk.StringVar(value="（检查更新后显示 GitHub Release 附件直链）")
+        ttk.Entry(lrow, textvariable=self.var_up_url, state="readonly").pack(
+            side="left", fill="x", expand=True, padx=(S(8), S(6)))
+        ttk.Button(lrow, text="复制", style="Ghost.TButton",
+                   command=self._copy_update_url).pack(side="left")
+        self.lbl_up_asset = ttk.Label(
+            c, text="下载链接就是 GitHub Release 附件的地址，不走第三方网盘。",
+            style="MutedCard.TLabel")
+        self.lbl_up_asset.pack(anchor="w", pady=(S(6), 0))
+        brow = ttk.Frame(c, style="Card.TFrame")
+        brow.pack(fill="x", pady=(S(10), 0))
+        self.btn_up_check = ttk.Button(brow, text="检查更新", style="Ghost.TButton",
+                                       command=self.check_update_clicked)
+        self.btn_up_check.pack(side="left")
+        self.btn_up_go = ttk.Button(brow, text="下载并更新", style="Accent.TButton",
+                                    command=self.start_update, state="disabled")
+        self.btn_up_go.pack(side="left", padx=(S(8), 0))
+        ttk.Button(brow, text="打开发布页", style="Ghost.TButton",
+                   command=lambda: open_url((self._rel or {}).get("html_url")
+                                            or GITHUB_RELEASES_URL)).pack(side="left", padx=(S(8), 0))
+        self.pb_up = ttk.Progressbar(t, mode="determinate", maximum=100,
+                                     style="Idle.TProgressbar")
+        self.pb_up.pack(fill="x", pady=(0, S(8)))
+
+        # ② GitHub 仓库
+        c = self._card(t, "② GitHub 仓库", hint="hxh996633/file-disguiser")
+        row = ttk.Frame(c, style="Card.TFrame")
+        row.pack(fill="x")
+        ttk.Label(row, text="项目地址", style="Card.TLabel").pack(side="left")
+        self.var_github_url = tk.StringVar(value=GITHUB_REPO_URL)
+        ttk.Entry(row, textvariable=self.var_github_url, state="readonly").pack(
+            side="left", fill="x", expand=True, padx=(S(8), S(6)))
+        ttk.Button(row, text="复制", style="Ghost.TButton",
+                   command=lambda: self._copy_url(GITHUB_REPO_URL, "GitHub 链接")).pack(side="left")
+        brow = ttk.Frame(c, style="Card.TFrame")
+        brow.pack(fill="x", pady=(S(10), 0))
+        ttk.Button(brow, text="打开 GitHub 仓库", style="Ghost.TButton",
+                   command=lambda: open_url(GITHUB_REPO_URL)).pack(side="left")
+        ttk.Button(brow, text="Release 发布页", style="Ghost.TButton",
+                   command=lambda: open_url(GITHUB_RELEASES_URL)).pack(side="left", padx=(S(8), 0))
+        ttk.Button(brow, text="问题反馈 Issues", style="Ghost.TButton",
+                   command=lambda: open_url(GITHUB_ISSUES_URL)).pack(side="left", padx=(S(8), 0))
+        ttk.Label(c, text="源码、更新日志和历史版本都在 GitHub 上；把链接发给别人，也能直接去 Release 下载。",
+                  style="MutedCard.TLabel").pack(anchor="w", pady=(S(8), 0))
+
     # -------------------------------------------------- 帮助页
     def _build_help_tab(self):
         c = self._card(self.tab_help.inner, "使用说明", hint="建议先读一遍")
@@ -6576,6 +7042,20 @@ class DisguiserApp(tk.Tk):
   · 选好会记在 exe 同目录的 settings.json 里，下次打开还是这个。
   · 深浅两套只是配色不同，功能、布局、数据完全一样。
 
+【GitHub 与更新（最新版本直接来自 GitHub）】
+  · 左侧「GitHub 与更新」页集中放了两样东西：软件更新 和 GitHub 项目链接。
+  · 项目地址：{repo}
+    源码、更新日志、历史版本都在这里；Release 发布页：{rel}
+  · 启动 1.5 秒后会在后台查一次 GitHub 最新 Release，有新版本时状态栏会显示
+    「有新版本 vX.Y，点此更新」，点一下跳到该页。
+  · 更新怎么走：点【检查更新】→ 看到新版本后点【下载并更新】→ 程序从
+    GitHub Release 的附件直链下载新 exe（不是第三方网盘）→ 校验 → 写回 exe →
+    自动重新打开。下载链接就显示在页面上，也可以点【复制】。
+  · 更新会保留软件里已存的密码库：旧 exe 尾部的自存密码库会接到新 exe 尾部，
+    升级不会把你自己加的密码冲掉。
+  · 当前是源码（python）运行时不会替换自身，只会把新 exe 下载到临时目录。
+  · 检查更新需要能连上 GitHub；连不上时页面会提示，可点【打开发布页】手动下载。
+
 【关于 7-Zip / UnRAR】
   · 程序里**已经内置 7-Zip**（tools\\7z），打包加密、解压 AES 压缩包都能自己搞定，
     别人拿到 exe 不用再单独装 7-Zip。
@@ -6598,7 +7078,8 @@ class DisguiserApp(tk.Tk):
 【免责声明】
 本工具仅实现一种公开的文件格式拼接技巧，不是加密工具，也不提供任何隐蔽性保证。
 请仅用于学习与合法用途，遵守你所在地区的法律法规。因使用本工具产生的一切后果由使用者承担。
-""".format(name=APP_NAME, ver=APP_VERSION)
+""".format(name=APP_NAME, ver=APP_VERSION, repo=GITHUB_REPO_URL,
+           rel=GITHUB_RELEASES_URL)
         txt.insert("1.0", help_text)
         txt.configure(state="disabled")
         txt.tag_configure("x", foreground=MUTED)
@@ -7813,13 +8294,27 @@ class DisguiserApp(tk.Tk):
             elif what == "ptest":
                 self._after_ptest(result)
         elif kind == "update":
-            # 3.3：有新版本 → 状态栏右侧出现可点的下载提示
-            _, tag, url = (list(item) + ["", ""])[:3]
-            self._update_url = url or ""
+            # 3.5：启动自动检查有结果 → 刷新「GitHub 与更新」页 + 状态栏提示
+            self._apply_update_info(item[1] if len(item) > 1 else None, manual=False)
+        elif kind == "update_check":
+            # 3.5：手动【检查更新】的结果（None = 连不上 GitHub）
+            self._apply_update_info(item[1] if len(item) > 1 else None, manual=True)
+        elif kind == "update_prog":
+            # 3.5：下载进度（done / total 字节）
             try:
-                self.lbl_update.configure(text="有新版本 %s，点此下载" % tag)
+                done, total = int(item[1] or 0), int(item[2] or 0)
+                pct = (done * 100.0 / total) if total else 0
+                self.pb_up["value"] = max(0, min(100, pct))
+                self.lbl_up_state.configure(
+                    text="正在从 GitHub 下载… %s / %s（%.0f%%）"
+                         % (human_size(done), human_size(total) if total else "?",
+                            pct if total else 0))
             except Exception:
                 pass
+        elif kind == "update_dl_done":
+            self._finish_update_download(item[1], item[2], item[3])
+        elif kind == "update_dl_fail":
+            self._update_failed(str(item[1]) if len(item) > 1 else "未知错误")
 
 
 # ================================================================ CLI
